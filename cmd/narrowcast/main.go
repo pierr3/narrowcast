@@ -715,6 +715,28 @@ func (c *dspChain) Reset() {
 	}
 }
 
+// Restart tells the stateful stages that this block begins a new transmission
+// rather than continuing the last one, which on the airband means a different
+// station: the aircraft overhead and the ground controller answering it can be
+// 20 dB apart. Both stages that hold a level across a squelch gap need telling,
+// and for the same reason — what they learned describes the station that just
+// stopped talking.
+//
+// Unlike Reset this keeps filter history and the tuning: the channel has not
+// changed, only who is on it.
+func (c *dspChain) Restart() {
+	if c.gain != nil {
+		// Carrying the old gain over leaves a quiet station barely audible
+		// until hang and decay have run their course.
+		c.gain.Restart()
+	}
+	if c.nr != nil {
+		// Carrying the old noise floor over subtracts a quiet station against
+		// an estimate up to 20 dB too high, which eats the first ~400 ms of it.
+		c.nr.Restart()
+	}
+}
+
 // Carrier tracking tuning constants.
 const (
 	// carrierFFTSize is the scan FFT length, run on the channel stream. At the
@@ -1419,12 +1441,7 @@ func runPipeline(state *serverState, stop <-chan struct{}) {
 			}
 			if !wasOpen {
 				wasOpen = true
-				// A new transmission, not a continuation. On the airband the
-				// previous one might have been an aircraft directly overhead and
-				// this one a distant ground station 20 dB down; carrying the old
-				// gain over leaves the quiet one barely audible until hang and
-				// decay have run their course.
-				chain.gain.Restart()
+				chain.Restart()
 			}
 
 			// AGC: smooth gain control (regular AGC for FM, hang-time for AM).

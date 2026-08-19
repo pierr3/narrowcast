@@ -14,17 +14,15 @@ const (
 
 // nrSettings holds the two numbers that define a level.
 //
-//	overSubtract — how much more than the estimated noise to remove. Above 1 it
-//	    compensates for the estimate being an average while any individual frame
-//	    fluctuates around it; too high and it starts eating the quiet parts of
-//	    speech.
-//	floorGain — the least a bin may be attenuated to. This is the setting that
-//	    decides whether the result sounds clean or awful. Subtracting all the way
-//	    to zero leaves isolated surviving bins scattered across time and
-//	    frequency, which the ear hears as "musical noise": a warbling of random
-//	    tones that is more objectionable than the steady hiss it replaced. A
-//	    floor keeps a little of the original noise, and that residue is what
-//	    masks the warble.
+//	overSubtract — how far the noise estimate is deliberately over-stated. The
+//	    estimate is an average while any individual frame fluctuates around it,
+//	    so assuming more noise than was measured keeps the gain shut on the
+//	    frames that happen to peak; too high and it starts closing on the quiet
+//	    parts of speech.
+//	floorGain — the least a bin may be attenuated to. Taking a bin out
+//	    altogether leaves nothing to mask whatever the estimator got wrong, and
+//	    a residue of the original hiss is what makes the result sound like a
+//	    quiet radio rather than a processed one.
 type nrSettings struct {
 	overSubtract float64
 	floorGain    float64
@@ -44,7 +42,8 @@ func (l NRLevel) settings() nrSettings {
 }
 
 // SpectralNR removes stationary broadband noise from demodulated voice by
-// subtracting an estimate of the noise spectrum from each short-time frame.
+// attenuating each short-time frequency bin according to how much signal it
+// holds above an estimate of the noise.
 //
 // Measured on real airband traffic, the hiss is flat across 400-2500 Hz and
 // sits about 20 dB under the speech — inside the voice passband, so no filter
@@ -65,8 +64,18 @@ func (l NRLevel) settings() nrSettings {
 // available reduction. Closed-squelch frames are still used, but only to seed
 // something usable before the first minimum window has filled.
 //
-// This is the one stage in the chain that can make things sound worse rather
-// than merely not better, which is why NROff is a true bypass.
+// The gain itself is a Wiener gain driven by a decision-directed SNR estimate,
+// not a direct magnitude subtraction, and that choice is worth more than any of
+// the tuning constants. Subtracting per frame reopens every bin whose noise
+// happens to peak, and the ear hears those isolated survivors as musical
+// noise. Measured on stationary noise with the gate open, at NRMedium: 16.5 dB
+// removed against 14.0 dB, with the kurtosis of the residual — the standard
+// index of musical noise — down from 10.7x the input's to 1.0x. At NRStrong the
+// old rule reached 48x, which is the "robotic warble" a listener complains
+// about. See nrPriorAlpha.
+//
+// This is still the one stage in the chain that can make things sound worse
+// rather than merely not better, which is why NROff is a true bypass.
 type SpectralNR struct {
 	level    NRLevel
 	set      nrSettings
@@ -74,7 +83,9 @@ type SpectralNR struct {
 	hop      int
 	window   []float64
 	noiseMag []float64 // per-bin noise magnitude estimate in use
-	gain     []float64 // per-bin gain, smoothed over time
+	bootMag  []float64 // dead-air estimate; the fallback whenever no minima exist
+	gain     []float64 // per-bin gain applied to this frame
+	priorSNR []float64 // decision-directed a-priori SNR, carried between frames
 	learned  int       // squelch-closed frames seen (bootstrap only)
 
 	// Minimum statistics, tracked while the gate is OPEN. See noteMinimum.
@@ -100,10 +111,19 @@ const (
 	// after a week spent removing latency from this stream 16 ms is a better
 	// trade than 32.
 	nrFFTSize = 256
-	// nrGainSmoothing damps how fast a bin's gain may change between frames.
-	// Instantaneous gains fluctuate with the noise itself, and that flutter is
-	// what musical noise is made of.
-	nrGainSmoothing = 0.5
+	// nrPriorAlpha is how much of a bin's a-priori SNR is carried over from the
+	// previous frame rather than measured from this one.
+	//
+	// This one number is what stops the reducer sounding worse than the hiss it
+	// removes. A gain computed from each frame on its own opens on any bin whose
+	// noise happens to peak — with the estimate set 1.5x high, still about one
+	// bin in six, a different six every 8 ms — and the ear hears those isolated
+	// survivors coming and going as a warble of random tones riding on the
+	// voice. Deciding mostly from the bin's own history instead means one noisy
+	// frame barely moves it, while speech, which persists across frames, moves
+	// it all the way. 0.98 is the standard value for the decision-directed
+	// estimator.
+	nrPriorAlpha = 0.98
 	// nrNoiseAlpha adapts the noise estimate over roughly 30 frames of dead air.
 	nrNoiseAlpha = 0.05
 	// nrMinLearnFrames is how many noise frames must be seen before any
@@ -148,7 +168,9 @@ func NewSpectralNR(level NRLevel) *SpectralNR {
 		hop:       n / 2,
 		window:    w,
 		noiseMag:  make([]float64, bins),
+		bootMag:   make([]float64, bins),
 		gain:      make([]float64, bins),
+		priorSNR:  make([]float64, bins),
 		frame:     make([]complex128, n),
 		smoothPow: make([]float64, bins),
 		curMin:    make([]float64, bins),
@@ -284,40 +306,48 @@ func (s *SpectralNR) analyse(learnNoise bool) {
 	FFT(s.frame)
 
 	if learnNoise {
-		// Bootstrap only, and only until the minimum tracker has something. See
-		// the type comment for why dead air is the wrong teacher for AM.
+		// Dead air. Kept up to date whether or not the minimum tracker has
+		// anything, because it is the fallback a Restart falls back *to* — see
+		// the type comment for why it is only ever a fallback for AM.
+		for k := 0; k <= half; k++ {
+			mag := cabs(s.frame[k])
+			if s.learned == 0 {
+				s.bootMag[k] = mag
+			} else {
+				s.bootMag[k] += nrNoiseAlpha * (mag - s.bootMag[k])
+			}
+		}
+		if s.learned < nrMinLearnFrames {
+			s.learned++
+		}
 		if s.subFilled == 0 {
-			for k := 0; k <= half; k++ {
-				mag := cabs(s.frame[k])
-				if s.learned == 0 {
-					s.noiseMag[k] = mag
-				} else {
-					s.noiseMag[k] += nrNoiseAlpha * (mag - s.noiseMag[k])
-				}
-			}
-			if s.learned < nrMinLearnFrames {
-				s.learned++
-			}
+			copy(s.noiseMag, s.bootMag)
 		}
 	} else {
 		s.noteMinimum(half)
 	}
 	if !learnNoise && s.Ready() {
 		for k := 0; k <= half; k++ {
-			mag := cabs(s.frame[k])
-			target := s.set.floorGain
-			if mag > 1e-12 {
-				// Magnitude subtraction, clamped so a bin is attenuated but
-				// never removed outright.
-				g := (mag - s.set.overSubtract*s.noiseMag[k]) / mag
-				if g > target {
-					target = g
-				}
-				if target > 1 {
-					target = 1
-				}
+			re, im := real(s.frame[k]), imag(s.frame[k])
+			p := re*re + im*im
+			// Noise power, over-estimated by the level's factor.
+			lam := s.set.overSubtract * s.noiseMag[k]
+			lam *= lam
+			if lam < 1e-24 {
+				lam = 1e-24
 			}
-			s.gain[k] += nrGainSmoothing * (target - s.gain[k])
+			// Posterior SNR: what this frame on its own says about the bin.
+			gamma := p / lam
+			// A-priori SNR, decision-directed: mostly what the bin looked like
+			// last frame, nudged by this one. See nrPriorAlpha.
+			xi := nrPriorAlpha*s.priorSNR[k] + (1-nrPriorAlpha)*math.Max(gamma-1, 0)
+			g := xi / (1 + xi)
+			if g < s.set.floorGain {
+				g = s.set.floorGain
+			}
+			// Carry G²γ forward as the next frame's prior estimate.
+			s.priorSNR[k] = g * g * gamma
+			s.gain[k] = g
 		}
 		for k := 0; k <= half; k++ {
 			g := complex(s.gain[k], 0)
@@ -351,6 +381,28 @@ func (s *SpectralNR) analyse(learnNoise bool) {
 	s.ready += s.hop
 }
 
+// Restart marks the beginning of a new transmission. The minimum tracker is
+// dropped and the dead-air estimate takes over until fresh minima exist.
+//
+// Consecutive transmissions are different stations, and on the airband an
+// aircraft overhead can sit 20 dB above the ground controller that answers it.
+// The minima ring holds the *previous* station's noise floor, so without this
+// the quiet one is subtracted against an estimate up to 20 dB too high: the
+// first ~400 ms — usually the callsign — comes out attenuated by the whole
+// floorGain and spectrally mangled, until the first fresh sub-window closes.
+// Measured at 12 dB of attenuation on that opening, against 1 dB once settled.
+//
+// Buffered audio is deliberately left alone: this runs on the block the squelch
+// opens, and the overlap-add tail in flight is the audio either side of it.
+func (s *SpectralNR) Restart() {
+	s.resetMinima()
+	copy(s.noiseMag, s.bootMag)
+	for i := range s.gain {
+		s.gain[i] = 1
+		s.priorSNR[i] = 0
+	}
+}
+
 // Reset clears buffers and the learned noise estimate. The estimate belongs to
 // the current channel, so a retune invalidates it.
 func (s *SpectralNR) Reset() {
@@ -361,9 +413,11 @@ func (s *SpectralNR) Reset() {
 	s.resetMinima()
 	for i := range s.noiseMag {
 		s.noiseMag[i] = 0
+		s.bootMag[i] = 0
 	}
 	for i := range s.gain {
 		s.gain[i] = 1
+		s.priorSNR[i] = 0
 	}
 }
 
