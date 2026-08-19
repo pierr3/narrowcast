@@ -647,6 +647,13 @@ type dspChain struct {
 	carrierWindow   *dsp.HannWindow
 	lastCarrierScan time.Time
 	pendingOffset   float64
+	// carrierLocked says whether the current offset came from a scan of the
+	// transmission in progress, as opposed to being left over from the last one.
+	carrierLocked bool
+
+	// squelchWasOpen is the previous block's gate decision, so the chain can
+	// tell a new transmission from a continuation of one. See Restart.
+	squelchWasOpen bool
 
 	// dcBlock removes the tuner's LO leakage from the raw IQ before anything
 	// reads it. See dsp.IQDCBlocker for why that matters to four stages at once.
@@ -704,6 +711,7 @@ func (c *dspChain) Reset() {
 		c.fineTune.SetOffset(0)
 		c.pendingOffset = 0
 		c.lastCarrierScan = time.Time{}
+		c.carrierLocked = false
 	}
 	if c.dcBlock != nil {
 		// The offset belongs to the tuner at its current frequency, so a
@@ -713,6 +721,7 @@ func (c *dspChain) Reset() {
 	if c.opusEnc != nil {
 		c.opusEnc.Reset()
 	}
+	c.squelchWasOpen = false
 }
 
 // Restart tells the stateful stages that this block begins a new transmission
@@ -725,6 +734,13 @@ func (c *dspChain) Reset() {
 // Unlike Reset this keeps filter history and the tuning: the channel has not
 // changed, only who is on it.
 func (c *dspChain) Restart() {
+	// The tuning the last station was found at says nothing about this one, and
+	// on an offset-carrier channel they differ by several kHz — so drop the lock
+	// and let the scan below run on this block rather than up to two scan
+	// intervals from now.
+	c.carrierLocked = false
+	c.lastCarrierScan = time.Time{}
+	c.pendingOffset = 0
 	if c.gain != nil {
 		// Carrying the old gain over leaves a quiet station barely audible
 		// until hang and decay have run their course.
@@ -832,6 +848,15 @@ func (c *dspChain) demodBlock(iq []complex128, squelchDb float64, tunedHz uint64
 	c.squelch.SetThreshold(squelchDb)
 	open := c.squelch.Update(channelPowerDb, len(channelIQ))
 
+	// A new transmission, not a continuation. Handled here rather than in the
+	// pipeline because every stage below has to see restarted state on this very
+	// block — the carrier scan most of all, since it is what decides whether
+	// this block is intelligible at all.
+	if open && !c.squelchWasOpen {
+		c.Restart()
+	}
+	c.squelchWasOpen = open
+
 	// Carrier tracking + narrow filtering (AM only). Tracking reads the wide
 	// stream above; only the audio path gets narrowed.
 	if c.fineTune != nil {
@@ -896,6 +921,26 @@ func (c *dspChain) trackCarrier(channel []complex128, now time.Time) {
 	c.carrierWindow.Apply(c.carrierFFT)
 	dsp.FFT(c.carrierFFT)
 	offset := dsp.FindCarrierOffset(c.carrierFFT, c.channelRate, c.carrierSearchHz)
+
+	// The first scan of a transmission is believed on the spot. The
+	// two-scans-must-agree rule below exists to stop a noise peak dragging the
+	// tuning around mid-transmission, but at the start of one there is nothing
+	// better to go on, and the alternative — keeping the previous station's
+	// offset until two scans agree — is not caution, it is a filter provably
+	// pointed at a transmitter that has stopped. Measured against a station
+	// 5 kHz off the previous one's carrier, waiting cost 300 ms of audio at
+	// *negative* output SNR before the tuning caught up. A first scan that
+	// happens to be wrong is corrected by the same rule two scans later, which
+	// is no worse than what waiting cost anyway.
+	if !c.carrierLocked {
+		c.carrierLocked = true
+		c.pendingOffset = offset
+		if math.Abs(offset-c.fineTune.OffsetHz()) > carrierMoveHz {
+			log.Printf("[dsp] new transmission, carrier at %+.0f Hz from centre", offset)
+			c.fineTune.SetOffset(offset)
+		}
+		return
+	}
 
 	// Believe it only once two scans agree, then move only if it's worth it.
 	if math.Abs(offset-c.pendingOffset) <= carrierAgreeHz {
@@ -1230,6 +1275,8 @@ func runPipeline(state *serverState, stop <-chan struct{}) {
 	// squelchOpen is this block's gate decision; wasOpen tracks the previous one
 	// so the Opus encoder is reset exactly once on close — without that, samples
 	// buffered before the gap get prepended to the next transmission as a click.
+	// The DSP stages track the same transition themselves, in demodBlock, since
+	// they need it acted on before the block is demodulated rather than after.
 	squelchOpen := false
 	wasOpen := false
 
@@ -1441,7 +1488,6 @@ func runPipeline(state *serverState, stop <-chan struct{}) {
 			}
 			if !wasOpen {
 				wasOpen = true
-				chain.Restart()
 			}
 
 			// AGC: smooth gain control (regular AGC for FM, hang-time for AM).

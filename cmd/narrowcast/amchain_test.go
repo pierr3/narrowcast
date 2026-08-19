@@ -152,6 +152,102 @@ func TestAMOutputSNRVsChannelSNR(t *testing.T) {
 	}
 }
 
+// noiseOnly builds a block with no carrier in it at all, i.e. dead air between
+// transmissions.
+func noiseOnly(n int, sigma float64, rng *rand.Rand) []complex128 {
+	out := make([]complex128, n)
+	for i := range out {
+		out[i] = complex(rng.NormFloat64()*sigma, rng.NormFloat64()*sigma)
+	}
+	return out
+}
+
+// blockSNR is the 1 kHz tone against everything else in one block of audio.
+func blockSNR(audio []float64) float64 {
+	if len(audio) == 0 {
+		return math.Inf(-1)
+	}
+	tone := goertzel(audio, amToneHz, amAudioRate) * 2 / float64(len(audio))
+	rest := totalPower(audio) - tone
+	if tone <= 0 || rest <= 0 {
+		return math.Inf(-1)
+	}
+	return 10 * math.Log10(tone/rest)
+}
+
+// Two stations on one channel with carriers several kHz apart, which is what an
+// offset-carrier airband channel is: the ground station transmits off the
+// nominal frequency and the aircraft answering it transmits on. The fine filter
+// is only ±3.5 kHz wide, so if it stays pointed where the last station was, the
+// new one is outside it and what comes out is not speech.
+//
+// The tracker used to need two scans 200 ms apart to *agree* before it would
+// move, and it wouldn't start counting until the first scan after the gate
+// opened. Measured here, that cost the first 200 ms of the second station at
+// output SNR between -5 and -16 dB — audible as a burst of mush over the
+// opening syllables, on every handover, which on a busy sector is every other
+// transmission.
+func TestAMCarrierHandoverToANewStation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.SampleRate = amTestRate
+	// Above the noise-only channel power below, so the gate really closes in the
+	// gap; the handover is only interesting if the chain sees a new transmission.
+	cfg.SquelchDBm = -20
+
+	chain, err := buildDSPChain(protocol.ModeAM, cfg, cfg.OpusBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(1))
+	var phase, modPhase float64
+	const sigma = 0.1
+
+	block := 0
+	feed := func(iq []complex128) ([]float64, bool) {
+		out, _, open := chain.demodBlock(iq, float64(cfg.SquelchDBm), 125_500_000, testClock(block))
+		block++
+		return out, open
+	}
+
+	// A ground station 5 kHz off the nominal channel, long enough to lock on.
+	for i := 0; i < 60; i++ {
+		feed(amSignal(amBlockLen, &phase, &modPhase, -5000, sigma, 0.7, rng))
+	}
+	if off := chain.fineTune.OffsetHz(); math.Abs(off+5000) > 200 {
+		t.Fatalf("tracker sits at %+.0f Hz, expected it to have found the carrier at -5000", off)
+	}
+
+	// Dead air, long enough for the hang timer to expire and the gate to shut.
+	for i := 0; i < 50; i++ {
+		if _, open := feed(noiseOnly(amBlockLen, sigma, rng)); i == 49 && open {
+			t.Fatal("gate still open after a second of dead air")
+		}
+	}
+
+	// An aircraft on the nominal channel answers.
+	var worst = math.Inf(1)
+	for i := 0; i < 15; i++ {
+		out, open := feed(amSignal(amBlockLen, &phase, &modPhase, 0, sigma, 0.7, rng))
+		if !open {
+			t.Fatalf("block %d: gate shut on a full-strength carrier", i)
+		}
+		snr := blockSNR(out)
+		if i <= 1 {
+			// The block the gate opens on straddles the dead air before it, and
+			// the one after still has the transition in its filter history.
+			t.Logf("block %d (%3.0f ms, settling): output SNR %6.1f dB", i, float64(i)*20, snr)
+			continue
+		}
+		t.Logf("block %d (%3.0f ms): output SNR %6.1f dB", i, float64(i)*20, snr)
+		if snr < worst {
+			worst = snr
+		}
+	}
+	if worst < 10 {
+		t.Errorf("worst output SNR in the first 300 ms of the new station was %.1f dB", worst)
+	}
+}
+
 // twoToneAM modulates the carrier with two equal tones at once. Measuring the
 // ratio between them at the output is the only honest way to see a shaping
 // filter through an AGC: with a single tone the AGC simply normalises whatever
