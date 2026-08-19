@@ -631,7 +631,7 @@ type dspChain struct {
 	voiceHPF    *dsp.HighPassIIR   // voice bandpass high-pass (AM only)
 	voiceLPF    *dsp.RealFIRFilter // voice bandpass low-pass (AM only)
 	presence    *dsp.PresenceEQ    // consonant-band lift (AM only)
-	nr          *dsp.SpectralNR    // spectral-subtraction noise reduction (AM only)
+	nr          *dsp.SpectralNR    // per-bin spectral noise reduction (AM only)
 	limiter     *dsp.SoftLimiter   // soft clipper for ADC saturation
 	gain        gainStage          // AGC (FM) or hang-time AudioAGC (AM)
 	squelch     *dsp.Squelch       // gates on channel power, not audio level

@@ -79,17 +79,17 @@ type Config struct {
 	// It buys intelligibility, not signal-to-noise: noise in that band is
 	// lifted by exactly as much as the voice. See dsp.PresenceEQ.
 	AMPresenceDb float64
-	// AMNoiseReduction is spectral-subtraction strength: 0 off, 1 light,
-	// 2 medium, 3 strong.
+	// AMNoiseReduction is noise-reduction strength: 0 off, 1 light, 2 medium,
+	// 3 strong.
 	//
 	// Measured on real airband traffic, the hiss is flat across 400-2500 Hz and
 	// about 20 dB under the speech — inside the voice passband, where no filter
-	// can reach it. Subtracting a learned noise spectrum per bin can, because
-	// speech occupies any given bin only intermittently while the noise is
-	// always present. See dsp.SpectralNR.
+	// can reach it. Attenuating per frequency bin can, because speech occupies
+	// any given bin only intermittently while the noise is always present. See
+	// dsp.SpectralNR.
 	//
 	// This is the one stage that can make things sound worse rather than merely
-	// not better: subtract too hard and the residue becomes "musical noise", a
+	// not better: press too hard and the residue becomes "musical noise", a
 	// warble of isolated tones. 0 is a true bypass.
 	AMNoiseReduction int
 
