@@ -324,3 +324,37 @@ func TestPresenceIsAMOnly(t *testing.T) {
 		}
 	}
 }
+
+// The carrier search window has to hold two conflicting requirements at once,
+// and the numbers are close enough together that only a test keeps them honest:
+// it must reach the ±7.5 kHz offset carriers a 25 kHz channel can be served by,
+// and it must stop short of the 8.33 kHz neighbour that the same channel has in
+// Europe, because the 25 kHz channels are a subset of the 8.33 grid.
+func TestAirbandSearchWindowExcludesTheNeighbouringChannel(t *testing.T) {
+	const (
+		offsetCarrier = 7_500.0      // furthest legal offset-carrier transmitter
+		spacing833    = 25_000.0 / 3 // 8.33 kHz grid step
+	)
+	for _, tc := range []struct {
+		name   string
+		freqHz uint64
+		near   float64 // must be inside the window
+		far    float64 // must be outside it
+	}{
+		{"25 kHz channel", 121_500_000, offsetCarrier, spacing833},
+		// On the 8.33 grid there are no offset carriers, and the neighbours are
+		// one step away in both directions.
+		{"8.33 kHz channel", 121_505_000, 2_500, spacing833 / 2},
+	} {
+		got := airbandSearchHz(tc.freqHz)
+		if got <= tc.near {
+			t.Errorf("%s: window ±%.0f Hz cannot reach a carrier at %.0f Hz", tc.name, got, tc.near)
+		}
+		if got >= tc.far {
+			t.Errorf("%s: window ±%.0f Hz reaches the neighbour at %.0f Hz", tc.name, got, tc.far)
+		}
+	}
+	if airbandSearchHz(144_800_000) != 0 {
+		t.Error("tracking should be disabled outside the airband")
+	}
+}

@@ -792,11 +792,20 @@ const (
 // airbandSearchHz says how far either side of centre to look for a carrier,
 // derived from the channel plan the tuned frequency belongs to.
 //
-// The window has to come from the plan, not be a constant. On a 25 kHz channel
-// the nearest other channel is 25 kHz away and offset-carrier transmitters sit
-// up to ±7.5 kHz out, so a wide search is both safe and necessary. On an 8.33
-// channel the neighbours are only 8.33 kHz away — search that wide and the
-// tuner would happily lock onto the next channel's traffic.
+// The window has to come from the plan, not be a constant. A 25 kHz channel may
+// be served by offset-carrier transmitters up to ±7.5 kHz out, so the search has
+// to reach that far. An 8.33 channel never is, and its neighbours are only
+// 8.33 kHz away, so the search must stay well inside them.
+//
+// Even on the 25 kHz grid the window has to stop short of 8.33 kHz. The 25 kHz
+// channels are a subset of the 8.33 grid, so in Europe a 25 kHz channel's
+// nearest neighbour is not 25 kHz away at all — it is an 8.33 channel 8.33 kHz
+// away, and a window of ±10 kHz put that neighbour's carrier inside the search.
+// It duly locked onto it: on the simulator's 121.500, which has an 8.33
+// neighbour on 121.508333 exactly because real air does, the tracker pointed the
+// fine filter at +8344 Hz and stayed there. ±7.8 kHz leaves the legal offsets a
+// few hundred Hz of transmitter tolerance and puts the neighbour's carrier half
+// a kilohertz outside, past the window function's main lobe.
 //
 // Carriers on the 8.33 grid are at multiples of 25000/3 Hz, so they don't divide
 // 25000 exactly; that's what distinguishes the two plans from the frequency
@@ -810,7 +819,7 @@ func airbandSearchHz(freqHz uint64) float64 {
 		return 0
 	}
 	if freqHz%25_000 == 0 {
-		return 10_000 // 25 kHz channel: covers ±7.5 kHz offset carriers
+		return 7_800 // 25 kHz channel: ±7.5 kHz offset carriers, and no further
 	}
 	return 3_500 // 8.33 kHz channel: stay well inside the neighbours
 }
@@ -1487,9 +1496,7 @@ func runPipeline(state *serverState, stop <-chan struct{}) {
 				}
 				continue
 			}
-			if !wasOpen {
-				wasOpen = true
-			}
+			wasOpen = true
 
 			// AGC: smooth gain control (regular AGC for FM, hang-time for AM).
 			chain.gain.Process(audioSamples)
