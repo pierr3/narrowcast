@@ -20,12 +20,27 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.pierr3.narrowcast</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>narrowcast</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Narrowcast plays audio through your Bluetooth speakers, headphones, or AirPods when connected.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Narrowcast uses the camera to scan a QR code shared by another device, so you can add its server without typing it in.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Narrowcast connects to a Pi on your local network when you save a server with a private address.</string>
 	<key>UIBackgroundModes</key>

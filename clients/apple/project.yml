@@ -77,6 +77,16 @@ targets:
         # speaker / headphones / AirPods. Without this Info.plist key iOS
         # silently denies BT routing on some hardware/iOS combos.
         NSBluetoothAlwaysUsageDescription: Narrowcast plays audio through your Bluetooth speakers, headphones, or AirPods when connected.
+        # Reading a shared server's QR code is the only thing the camera is
+        # used for; nothing is recorded or stored.
+        NSCameraUsageDescription: Narrowcast uses the camera to scan a QR code shared by another device, so you can add its server without typing it in.
+        # narrowcast:// carries the same payload the QR code does, so a link
+        # tapped in a message takes the identical path through the app.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.pierr3.narrowcast
+            CFBundleTypeRole: Viewer
+            CFBundleURLSchemes:
+              - narrowcast
     # Signing.local.xcconfig (gitignored) provides DEVELOPMENT_TEAM and
     # PROVISIONING_PROFILE_SPECIFIER so the team ID + profile name never
     # land in version control. Copy Signing.example.xcconfig before first
@@ -133,8 +143,29 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.pierr3.narrowcast.tests
         CODE_SIGNING_ALLOWED: NO
 
+  # UI tests for the flows whose whole value is in the tapping — sharing a
+  # server as a code, and what the confirm sheet says before a scanned one is
+  # added. The camera itself cannot be exercised on a simulator.
+  NarrowcastUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: NarrowcastUITests
+    dependencies:
+      - target: Narrowcast
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.pierr3.narrowcast.uitests
+      configs:
+        Debug:
+          "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": "YES"
+          "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+          "PROVISIONING_PROFILE_SPECIFIER[sdk=iphonesimulator*]": ""
+
 # Declared explicitly so `xcodebuild test -scheme Narrowcast` picks the test
-# target up; an autocreated scheme builds the app and runs nothing.
+# targets up; an autocreated scheme builds the app and runs nothing.
 schemes:
   Narrowcast:
     build:
@@ -146,3 +177,4 @@ schemes:
       config: Debug
       targets:
         - NarrowcastTests
+        - NarrowcastUITests
