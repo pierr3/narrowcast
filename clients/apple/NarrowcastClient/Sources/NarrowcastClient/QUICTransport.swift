@@ -41,10 +41,17 @@ public actor QUICTransport {
     /// Inbound buffer depth. AsyncStream defaults to unbounded, which for a
     /// realtime datagram feed is a latency trap: any consumer stall (a busy main
     /// thread, a slow decode) silently grows the queue, and the backlog is then
-    /// delivered as a burst instead of dropped. 64 datagrams is a little over a
-    /// second of audio; past that, newest-wins is the correct behaviour on a
-    /// path that already assumes loss.
-    private static let inboundDepth = 64
+    /// delivered as a burst instead of dropped, so newest-wins is the correct
+    /// behaviour on a path that already assumes loss.
+    ///
+    /// Like every other queue on this path, the depth is a latency budget rather
+    /// than a buffer size. 16 datagrams is ~230 ms at the combined audio, status
+    /// and spectrum rate — enough to cover a scheduling hiccup, and matched to
+    /// the server's own audio queue. It was 64, over a second, which a stall
+    /// turned into a second of stale audio arriving at once: the playout budget
+    /// sheds most of it on the way in, so all the extra depth bought was decode
+    /// work and one more glitch.
+    private static let inboundDepth = 16
 
     public init(host: String, port: UInt16, mode: Mode, alpn: String = "narrowcast-v1") {
         self.host = host

@@ -92,11 +92,11 @@ public actor NarrowcastClient {
     private static let pingInterval: UInt64 = 2_000_000_000
     private static let pingTimeout: CFTimeInterval = 10
 
-    /// Event buffer depth. Bounded for the same reason as the transport's
-    /// inbound stream: an unbounded buffer converts a consumer stall into
-    /// unbounded latency plus a catch-up burst, where dropping keeps playback
-    /// current on a path that already tolerates loss.
-    private static let eventDepth = 64
+    /// Event buffer depth. Bounded, and bounded shallow, for the same reason as
+    /// the transport's inbound stream: a buffer converts a consumer stall into
+    /// latency plus a catch-up burst, where dropping keeps playback current on a
+    /// path that already tolerates loss.
+    private static let eventDepth = 16
 
     public init(config: Config) {
         self.transport = QUICTransport(host: config.host, port: config.port, mode: config.mode)
