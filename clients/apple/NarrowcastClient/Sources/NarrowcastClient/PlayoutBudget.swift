@@ -8,12 +8,6 @@ import Foundation
 /// a stall adds packets that never come back out. Two different mechanisms are
 /// needed to keep it bounded, because there are two different ways it grows.
 ///
-/// `queuedFrames` must count only what has not yet been rendered. Delay the
-/// output route adds after that — the hardware buffer, or a Bluetooth hop — is
-/// real, but no dropped packet shortens it, and counting it here makes the
-/// standing-latency rule below chase an excess it can never drain. See
-/// AudioPlayer.deviceLatency.
-///
 ///   * A burst past `maxFrames` is shed immediately, down to `targetFrames`,
 ///     with the gap between the two acting as hysteresis so one burst is shed
 ///     once instead of oscillating around the ceiling.
@@ -35,6 +29,12 @@ import Foundation
 /// The excess goes in one step rather than being trimmed gradually: a single
 /// ~150 ms cut is one glitch, where dropping a packet at a time would chop
 /// repeatedly for as long as catching up took.
+///
+/// Both rules depend on `queuedFrames` counting only what has not yet been
+/// rendered. Delay the output route adds after that — the hardware buffer, or a
+/// Bluetooth hop — is real, but no dropped packet shortens it, and counting it
+/// here leaves the standing-latency rule chasing an excess it can never drain.
+/// See AudioPlayer.deviceLatency.
 public struct PlayoutBudget: Sendable {
 
     /// Backlog ceiling before shedding starts.
