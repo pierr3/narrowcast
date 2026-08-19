@@ -3,12 +3,17 @@ import NarrowcastProtocol
 
 // Horizontal scrolling bar of saved presets above the freq display. One tap
 // applies freq + mode + squelch + gain. Long press opens a context menu to
-// remove. Plus button captures the current state into a new entry.
+// overwrite the entry with what the radio is doing now, or remove it. Plus
+// button captures the current state into a new entry.
 struct FavoritesBar: View {
     @EnvironmentObject var store: FavoritesStore
     @ObservedObject var vm: ConnectionViewModel
 
     @State private var showAdd = false
+    // The favourite a confirm dialog is currently asking about. Overwriting a
+    // saved preset is one long press away from a mis-tap, and the entry it
+    // replaces is not recoverable, so the change is shown before it is made.
+    @State private var pendingUpdate: Favorite?
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -29,6 +34,39 @@ struct FavoritesBar: View {
             AddFavoriteSheet(vm: vm)
                 .presentationDetents([.medium])
         }
+        .alert(updateAlertTitle, isPresented: updateAlertShown, presenting: pendingUpdate) { fav in
+            Button("Cancel", role: .cancel) {}
+            Button("Update") {
+                store.update(fav.replacingParameters(from: liveSnapshot(named: fav.name)))
+            }
+        } message: { fav in
+            Text(changeSummary(for: fav))
+        }
+    }
+
+    /// The live radio state, as a Favorite, under the given name. The name is
+    /// only along for the ride — an update keeps the entry's own.
+    private func liveSnapshot(named name: String) -> Favorite {
+        vm.currentSnapshotForFavorite(name: name)
+    }
+
+    private func changes(for fav: Favorite) -> [Favorite.FieldChange] {
+        guard vm.freqHz != 0 else { return [] }
+        return fav.changes(to: liveSnapshot(named: fav.name))
+    }
+
+    private func changeSummary(for fav: Favorite) -> String {
+        changes(for: fav)
+            .map { "\($0.label)  \($0.before) → \($0.after)" }
+            .joined(separator: "\n")
+    }
+
+    private var updateAlertTitle: Text {
+        Text(pendingUpdate.map { "Update “\($0.name)”?" } ?? "")
+    }
+
+    private var updateAlertShown: Binding<Bool> {
+        Binding(get: { pendingUpdate != nil }, set: { if !$0 { pendingUpdate = nil } })
     }
 
     private func chip(for fav: Favorite) -> some View {
@@ -56,6 +94,16 @@ struct FavoritesBar: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            // Disabled rather than hidden when nothing differs: the greyed
+            // row answers "why is this doing nothing" without the user
+            // having to guess.
+            Button {
+                pendingUpdate = fav
+            } label: {
+                Label("Update to Current", systemImage: "arrow.clockwise")
+            }
+            .disabled(changes(for: fav).isEmpty)
+
             Button(role: .destructive) {
                 store.remove(id: fav.id)
             } label: {
@@ -102,7 +150,10 @@ struct AddFavoriteSheet: View {
                 Section("Snapshot") {
                     LabeledContent("Frequency", value: String(format: "%.3f MHz", Double(vm.freqHz) / 1_000_000))
                     LabeledContent("Mode", value: vm.mode.label)
-                    LabeledContent("Squelch", value: "\(Int(vm.squelchDb)) dB")
+                    // One decimal, as the squelch readout and the update
+                    // dialog both show it. Rounding to Int here made a
+                    // calibrated -62.4 read as -62 in the entry it created.
+                    LabeledContent("Squelch", value: String(format: "%.1f dB", vm.squelchDb))
                     LabeledContent("Gain", value: vm.autoGain ? "auto" : "\(Int(vm.manualGainDb)) dB")
                 }
             }

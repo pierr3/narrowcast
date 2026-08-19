@@ -114,3 +114,35 @@ targets:
           "CODE_SIGNING_ALLOWED[sdk=iphoneos*]": "NO"
           "CODE_SIGN_IDENTITY[sdk=iphoneos*]": ""
           "PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]": ""
+
+  # Unit tests for the app target's own model code. The two SPM packages
+  # carry their own tests; this covers what lives above them — the saved
+  # Favorite and Server types, which is where the logic behind a confirm
+  # dialog belongs.
+  NarrowcastTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: NarrowcastTests
+    dependencies:
+      - target: Narrowcast
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.pierr3.narrowcast.tests
+        CODE_SIGNING_ALLOWED: NO
+
+# Declared explicitly so `xcodebuild test -scheme Narrowcast` picks the test
+# target up; an autocreated scheme builds the app and runs nothing.
+schemes:
+  Narrowcast:
+    build:
+      targets:
+        Narrowcast: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - NarrowcastTests
