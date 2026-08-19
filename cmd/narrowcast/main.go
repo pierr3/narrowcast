@@ -832,17 +832,49 @@ const (
 // 25000 exactly; that's what distinguishes the two plans from the frequency
 // alone. Returns 0 to disable tracking outside the airband.
 func airbandSearchHz(freqHz uint64) float64 {
+	if !inAirband(freqHz) {
+		return 0
+	}
+	if is833Channel(freqHz) {
+		return 3_500 // 8.33 kHz channel: stay well inside the neighbours
+	}
+	return 7_800 // 25 kHz channel: ±7.5 kHz offset carriers, and no further
+}
+
+func inAirband(freqHz uint64) bool {
 	const (
 		airbandLow  = 118_000_000
 		airbandHigh = 137_000_000
 	)
-	if freqHz < airbandLow || freqHz > airbandHigh {
-		return 0
-	}
-	if freqHz%25_000 == 0 {
-		return 7_800 // 25 kHz channel: ±7.5 kHz offset carriers, and no further
-	}
-	return 3_500 // 8.33 kHz channel: stay well inside the neighbours
+	return freqHz >= airbandLow && freqHz <= airbandHigh
+}
+
+// is833Channel distinguishes the two airband plans from the frequency alone.
+// Carriers on the 8.33 grid are at multiples of 25000/3 Hz, so they don't
+// divide 25000 exactly; the 25 kHz channels are the subset that does.
+func is833Channel(freqHz uint64) bool {
+	return freqHz%25_000 != 0
+}
+
+// gateReadsNarrowChannel says whether the squelch and S-meter should read the
+// narrow post-fine-filter stream instead of the wide capture.
+//
+// The wide filter is 25 kHz, so on an 8.33 channel it admits four channels at
+// once and rejects the immediate neighbour by 2 dB — measured, and effectively
+// nothing. A station one channel up therefore reads as full-scale signal, opens
+// the gate, and the listener gets whatever the narrow filter leaves of it,
+// which is AGC'd-up nothing. Reading the narrow stream instead gives the gate
+// the same 46 dB of adjacent-channel rejection the audio path already has.
+//
+// It is only safe where the channel plan guarantees the wanted carrier is
+// inside the narrow filter. On a 25 kHz channel it is not: an offset-carrier
+// ground station up to ±7.5 kHz out sits in the narrow filter's stopband until
+// the tracker has moved it, and the tracker only runs while the gate is open —
+// so a narrow gate there would never open at all. Those channels keep the wide
+// reading; their nearest same-plan neighbour is 25 kHz away and the wide filter
+// does reject it.
+func gateReadsNarrowChannel(freqHz uint64) bool {
+	return inAirband(freqHz) && is833Channel(freqHz)
 }
 
 // demodBlock runs one block of raw IQ through the chain: channel filter,
@@ -875,9 +907,33 @@ func (c *dspChain) demodBlock(iq []complex128, squelchDb float64, tunedHz uint64
 	// constant-envelope, so channel power holds still while someone talks. The
 	// meter reports the same quantity the gate uses, so aiming the slider at
 	// what you see now works.
-	channelPowerDb := dsp.ChannelPowerDb(channelIQ)
+	widePowerDb := dsp.ChannelPowerDb(channelIQ)
+	channelSamples := len(channelIQ)
+
+	// Where the channel plan allows it, the gate reads the narrow stream
+	// instead, so the fine filter has to run before the measurement rather than
+	// after it. See gateReadsNarrowChannel. Tracking then runs on the previous
+	// block's gate decision — one block of staleness, on the only plan where
+	// the carrier is on channel anyway and the offset it finds is a few hundred
+	// Hz at most.
+	c.carrierSearchHz = airbandSearchHz(tunedHz)
+	narrowGate := c.fineTune != nil && gateReadsNarrowChannel(tunedHz)
+	if narrowGate {
+		if c.squelchWasOpen {
+			c.trackCarrier(channelIQ, now)
+		}
+		channelIQ = c.fineTune.Process(channelIQ)
+	}
+
+	channelPowerDb := widePowerDb
+	if narrowGate {
+		channelPowerDb = dsp.ChannelPowerDb(channelIQ)
+	}
 	c.squelch.SetThreshold(squelchDb)
-	open := c.squelch.Update(channelPowerDb, len(channelIQ))
+	// Hang time is counted in samples at the channel rate, so it is the wide
+	// stream's length that matters even when the reading came from the narrow
+	// one — the fine filter decimates to the audio rate on its way out.
+	open := c.squelch.Update(channelPowerDb, channelSamples)
 
 	// A new transmission, not a continuation. Handled here rather than in the
 	// pipeline because every stage below has to see restarted state on this very
@@ -906,14 +962,17 @@ func (c *dspChain) demodBlock(iq []complex128, squelchDb float64, tunedHz uint64
 	// what inflates channel power in the first place: an uncorrected receiver
 	// reads a dead channel as busy, holds the gate open, and would never offer a
 	// block the first condition and a shut gate could both accept.
-	if c.dcFloor.Observe(channelPowerDb) && (!open || c.dcBlock.Priming()) {
+	// The floor is learned from the wide reading in both cases. It is there to
+	// recognise the channel's own noise, and the leakage that inflates it is a
+	// property of the capture, not of whichever slice of it the gate reads.
+	if c.dcFloor.Observe(widePowerDb) && (!open || c.dcBlock.Priming()) {
 		c.dcBlock.Refine(iq)
 	}
 
-	// Carrier tracking + narrow filtering (AM only). Tracking reads the wide
-	// stream above; only the audio path gets narrowed.
-	if c.fineTune != nil {
-		c.carrierSearchHz = airbandSearchHz(tunedHz)
+	// Carrier tracking + narrow filtering (AM only), for the channels that gate
+	// on the wide reading and so still have both to do. Tracking reads the wide
+	// stream; only the audio path gets narrowed.
+	if c.fineTune != nil && !narrowGate {
 		if open {
 			c.trackCarrier(channelIQ, now)
 		}

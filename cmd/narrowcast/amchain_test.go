@@ -493,3 +493,57 @@ func TestAirbandSearchWindowExcludesTheNeighbouringChannel(t *testing.T) {
 		t.Error("tracking should be disabled outside the airband")
 	}
 }
+
+// channelPowerAt reports the power the squelch and S-meter read, in dB, for a
+// station of fixed strength sitting carrierOffsetHz from the tuned channel.
+// The gate is held open so the measurement is of the power reading itself.
+func channelPowerAt(t *testing.T, tunedHz uint64, carrierOffsetHz float64) float64 {
+	t.Helper()
+
+	cfg := config.DefaultConfig()
+	cfg.SampleRate = amTestRate
+	cfg.SquelchDBm = -200
+
+	chain, err := buildDSPChain(protocol.ModeAM, cfg, cfg.OpusBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rng := rand.New(rand.NewSource(1))
+	var phase, modPhase float64
+	var powerDb float64
+
+	// 40 blocks: filter history, the DC blocker and the carrier tracker all
+	// settle well inside that, and the last block's reading is the settled one.
+	const blocks = 40
+	for b := 0; b < blocks; b++ {
+		iq := amSignal(amBlockLen, &phase, &modPhase, carrierOffsetHz, 0.001, 0.7, rng)
+		_, powerDb, _ = chain.demodBlock(iq, float64(cfg.SquelchDBm), tunedHz, testClock(b))
+	}
+	return powerDb
+}
+
+// The squelch and the S-meter read the wide 25 kHz channel, which on an 8.33
+// channel is four neighbours wide. A station on the next 8.33 channel up is
+// rejected by the wide filter by only a few dB, so it reads as signal here: the
+// gate opens on a transmission the listener cannot hear, and what they get is
+// AGC'd-up nothing. The narrow filter downstream already rejects it by 46 dB —
+// the gate simply is not reading that stream.
+func TestSquelchRejectsTheNeighbouring833Channel(t *testing.T) {
+	const (
+		tuned833   = 121_508_333 // an 8.33 channel: not a multiple of 25 kHz
+		neighbour  = 25_000.0 / 3
+		wantReject = 40.0
+	)
+
+	onChannel := channelPowerAt(t, tuned833, 0)
+	adjacent := channelPowerAt(t, tuned833, neighbour)
+	reject := onChannel - adjacent
+
+	t.Logf("8.33 channel: on-channel %.1f dB, neighbour at +%.0f Hz %.1f dB, rejection %.1f dB",
+		onChannel, neighbour, adjacent, reject)
+	if reject < wantReject {
+		t.Errorf("adjacent-channel rejection at the gate is %.1f dB, want at least %.1f dB — "+
+			"the neighbouring channel opens the squelch", reject, wantReject)
+	}
+}
