@@ -342,7 +342,8 @@ func handleClient(ctx context.Context, conn quic.Connection, state *serverState)
 	w := protocol.NewWriter(conn)
 	defer func() {
 		if drops, errs := w.Stats(); drops > 0 || errs > 0 {
-			log.Printf("[client %s] writer shed %d datagrams, %d send errors", remote, drops, errs)
+			log.Printf("[client %s] writer shed %d datagrams (%d audio), %d send errors",
+				remote, drops, w.AudioDrops(), errs)
 		}
 		w.Close()
 	}()

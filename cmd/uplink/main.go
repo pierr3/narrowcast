@@ -252,10 +252,12 @@ func run(ctx context.Context, localAddr string, relayUDP *net.UDPAddr, relayHost
 	defer localWriter.Close()
 	defer func() {
 		if drops, errs := relayWriter.Stats(); drops > 0 || errs > 0 {
-			log.Printf("[uplink] relay direction shed %d datagrams, %d send errors", drops, errs)
+			log.Printf("[uplink] relay direction shed %d datagrams (%d audio), %d send errors",
+				drops, relayWriter.AudioDrops(), errs)
 		}
 		if drops, errs := localWriter.Stats(); drops > 0 || errs > 0 {
-			log.Printf("[uplink] local direction shed %d datagrams, %d send errors", drops, errs)
+			log.Printf("[uplink] local direction shed %d datagrams (%d audio), %d send errors",
+				drops, localWriter.AudioDrops(), errs)
 		}
 	}()
 

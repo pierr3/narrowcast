@@ -12,15 +12,35 @@ type Datagrammer interface {
 	SendDatagram([]byte) error
 }
 
-// Queue depths. hiDepth ≈ 1 s of audio at 50 packets/s — deep enough to ride
-// out a scheduling hiccup, shallow enough that a genuinely congested link
-// sheds old audio instead of accumulating a latency backlog.
+// Queue depths, one per priority class.
 //
-// loDepth is 2 because a stale spectrum frame has no value: if the link can't
+// audioDepth is the one that matters, and it is a latency budget rather than a
+// buffer size: the queue drains in send order, so whatever is in it is added to
+// every listener's delay. 8 packets is 160 ms at 50 packets/s — enough to ride
+// out a scheduling hiccup or a wifi retransmit, and no more than the 120 ms of
+// jitter buffer the client aims to hold anyway.
+//
+// It was 64, a second and a third of audio, and the argument for shedding
+// instead of queueing is much stronger than that: three of these queues sit in
+// series on the path (Pi → uplink → relay → client), so a stall anywhere put
+// seconds of standing latency in front of the listener. Worse, the client sheds
+// anything past 400 ms of backlog, so most of what a deep queue held was
+// audio it would discard on arrival — uplink bytes spent, from a 14 KB/s budget,
+// on packets nobody would ever hear, delaying the ones behind them. Shedding
+// the oldest instead is also the loss pattern Opus in-band FEC handles best:
+// the copy of a dropped frame rides in the packet after it.
+//
+// ctlDepth covers commands, status, seq marks and pongs. They are small and
+// infrequent, and a shed command is a user-visible bug — the frequency change
+// that didn't happen — so this queue is deep enough never to overflow in
+// practice, and drains ahead of audio because it can never crowd it out.
+//
+// fftDepth is 2 because a stale spectrum frame has no value: if the link can't
 // keep up, the newest frame is the only one worth sending.
 const (
-	hiDepth = 64
-	loDepth = 2
+	ctlDepth   = 32
+	audioDepth = 8
+	fftDepth   = 2
 )
 
 // Writer serializes datagram sends for one QUIC connection and never blocks
@@ -49,21 +69,24 @@ const (
 type Writer struct {
 	conn Datagrammer
 
-	hi   chan []byte // audio, status, seq-marks, commands — shed last
-	lo   chan []byte // FFT frames — shed first
+	ctl  chan []byte // commands, status, seq marks, pongs — never shed in practice
+	aud  chan []byte // Opus frames — shed oldest-first past a latency budget
+	fft  chan []byte // spectrum frames — shed first, keep only the newest
 	done chan struct{}
 
-	closeOnce sync.Once
-	drops     atomic.Uint64
-	errs      atomic.Uint64
+	closeOnce  sync.Once
+	drops      atomic.Uint64
+	audioDrops atomic.Uint64
+	errs       atomic.Uint64
 }
 
 // NewWriter starts the writer goroutine for conn. Call Close to stop it.
 func NewWriter(conn Datagrammer) *Writer {
 	w := &Writer{
 		conn: conn,
-		hi:   make(chan []byte, hiDepth),
-		lo:   make(chan []byte, loDepth),
+		ctl:  make(chan []byte, ctlDepth),
+		aud:  make(chan []byte, audioDepth),
+		fft:  make(chan []byte, fftDepth),
 		done: make(chan struct{}),
 	}
 	go w.run()
@@ -81,12 +104,18 @@ func (w *Writer) Send(dgram []byte) {
 	if len(dgram) == 0 {
 		return
 	}
-	q := w.hi
-	if dgram[0] == DatagramFFT {
-		q = w.lo
+	q := w.ctl
+	switch dgram[0] {
+	case DatagramFFT:
+		q = w.fft
+	case DatagramAudio, DatagramAudioSeq:
+		q = w.aud
 	}
 	if !offer(q, dgram) {
 		w.drops.Add(1)
+		if q == w.aud {
+			w.audioDrops.Add(1)
+		}
 	}
 }
 
@@ -104,14 +133,23 @@ func (w *Writer) Stats() (drops, errs uint64) {
 	return w.drops.Load(), w.errs.Load()
 }
 
+// AudioDrops is how many of Stats' drops were Opus frames. Worth separating in
+// a log line: shed spectrum frames are the adaptation working as designed and
+// cost the listener nothing, while shed audio is the link failing to carry the
+// voice.
+func (w *Writer) AudioDrops() uint64 {
+	return w.audioDrops.Load()
+}
+
 func (w *Writer) run() {
 	for {
-		// Strict priority: drain hi before ever looking at lo, so FFT frames
-		// can't delay audio behind them.
+		// Strict priority, control down to spectrum, so nothing can delay the
+		// class above it. The non-blocking passes come first; only when every
+		// queue is empty does the writer park on all of them at once.
 		select {
 		case <-w.done:
 			return
-		case b := <-w.hi:
+		case b := <-w.ctl:
 			w.emit(b)
 			continue
 		default:
@@ -120,9 +158,20 @@ func (w *Writer) run() {
 		select {
 		case <-w.done:
 			return
-		case b := <-w.hi:
+		case b := <-w.aud:
 			w.emit(b)
-		case b := <-w.lo:
+			continue
+		default:
+		}
+
+		select {
+		case <-w.done:
+			return
+		case b := <-w.ctl:
+			w.emit(b)
+		case b := <-w.aud:
+			w.emit(b)
+		case b := <-w.fft:
 			w.emit(b)
 		}
 	}

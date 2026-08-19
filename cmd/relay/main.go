@@ -212,7 +212,8 @@ func (r *relay) handleUplink(ctx context.Context, conn quic.Connection, dgram []
 	w.Close()
 
 	if drops, errs := w.Stats(); drops > 0 || errs > 0 {
-		log.Printf("[relay] uplink %s: shed %d datagrams, %d send errors", remote, drops, errs)
+		log.Printf("[relay] uplink %s: shed %d datagrams (%d audio), %d send errors",
+			remote, drops, w.AudioDrops(), errs)
 	}
 	log.Printf("[relay] uplink disconnected: %s", remote)
 }
@@ -241,7 +242,8 @@ func (r *relay) handleClient(ctx context.Context, conn quic.Connection, dgram []
 		w.Close()
 		conn.CloseWithError(0, "bye")
 		if drops, errs := w.Stats(); drops > 0 || errs > 0 {
-			log.Printf("[relay] client %s: shed %d datagrams, %d send errors", remote, drops, errs)
+			log.Printf("[relay] client %s: shed %d datagrams (%d audio), %d send errors",
+				remote, drops, w.AudioDrops(), errs)
 		}
 		log.Printf("[relay] client disconnected: %s (%d remaining)", remote, remaining)
 

@@ -83,7 +83,7 @@ func TestSendNeverBlocksOnStuckConnection(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		// Far more than any queue depth.
-		for i := 0; i < hiDepth*20; i++ {
+		for i := 0; i < audioDepth*20; i++ {
 			w.Send([]byte{DatagramAudio, byte(i)})
 		}
 		close(done)
@@ -110,7 +110,7 @@ func TestSendDropsOldestAndKeepsNewest(t *testing.T) {
 
 	// One send is consumed by the writer goroutine and blocks in the
 	// connection; the rest fill the queue.
-	total := hiDepth + 10
+	total := audioDepth + 10
 	for i := 0; i < total; i++ {
 		w.Send([]byte{DatagramAudio, byte(i)})
 	}
@@ -121,7 +121,7 @@ func TestSendDropsOldestAndKeepsNewest(t *testing.T) {
 	}
 
 	conn.release()
-	waitFor(t, func() bool { return conn.count() >= hiDepth })
+	waitFor(t, func() bool { return conn.count() >= audioDepth })
 
 	// The newest datagram must survive: for realtime audio, stale packets are
 	// worthless, so the queue sheds from the front.
@@ -139,7 +139,7 @@ func TestFFTIsLowerPriorityThanAudio(t *testing.T) {
 
 	// Fill both queues while the writer is stuck on its first send.
 	w.Send([]byte{DatagramFFT, 0}) // consumed by the goroutine, blocks
-	for i := 0; i < loDepth+5; i++ {
+	for i := 0; i < fftDepth+5; i++ {
 		w.Send([]byte{DatagramFFT, byte(i + 1)})
 	}
 	for i := 0; i < 4; i++ {
@@ -147,10 +147,10 @@ func TestFFTIsLowerPriorityThanAudio(t *testing.T) {
 	}
 
 	conn.release()
-	// loDepth FFT frames plus the four audio datagrams must all arrive; whether
+	// fftDepth FFT frames plus the four audio datagrams must all arrive; whether
 	// a further frame was already in flight when the gate opened depends on
 	// goroutine timing, so it isn't part of the expectation.
-	waitFor(t, func() bool { return conn.count() >= loDepth+4 })
+	waitFor(t, func() bool { return conn.count() >= fftDepth+4 })
 
 	// got[0] is whatever the writer goroutine picked up before it blocked, which
 	// may legitimately be an FFT frame. Everything after that must show audio
@@ -174,7 +174,73 @@ func TestFFTIsLowerPriorityThanAudio(t *testing.T) {
 	}
 
 	if dropped, _ := w.Stats(); dropped == 0 {
-		t.Error("expected FFT frames to be shed from the depth-2 low queue")
+		t.Error("expected FFT frames to be shed from the depth-2 spectrum queue")
+	}
+}
+
+// The audio queue is a latency budget, not a buffer: whatever sits in it is
+// added to every listener's delay, and the client discards anything past 400 ms
+// of backlog on arrival anyway. So a stalled link must leave the queue holding
+// its depth and no more, however long the stall lasts.
+func TestAudioBacklogIsBoundedToItsLatencyBudget(t *testing.T) {
+	conn := gatedConn()
+	w := NewWriter(conn)
+	defer w.Close()
+
+	const sent = audioDepth * 10
+	for i := 0; i < sent; i++ {
+		w.Send([]byte{DatagramAudioSeq, byte(i)})
+	}
+
+	conn.release()
+	waitFor(t, func() bool { return conn.count() >= audioDepth })
+	// One more may be in flight inside the blocked SendDatagram call.
+	if got := conn.count(); got > audioDepth+1 {
+		t.Errorf("delivered %d datagrams from a stalled queue of depth %d", got, audioDepth)
+	}
+	if drops, _ := w.Stats(); drops < uint64(sent-audioDepth-1) {
+		t.Errorf("only %d of %d datagrams shed", drops, sent)
+	}
+	if w.AudioDrops() == 0 {
+		t.Error("shed audio was not counted as audio")
+	}
+}
+
+// A frequency change that quietly went missing is a bug a user can see, so
+// commands must not be shed by the audio flooding past them — which is the
+// hazard of an audio queue shallow enough to overflow routinely.
+func TestCommandsSurviveAnAudioFlood(t *testing.T) {
+	conn := gatedConn()
+	w := NewWriter(conn)
+	defer w.Close()
+
+	w.Send([]byte{DatagramAudioSeq, 0}) // consumed by the goroutine, blocks
+	w.Send([]byte{CmdSetFrequency, 0xAB})
+	for i := 0; i < audioDepth*10; i++ {
+		w.Send([]byte{DatagramAudioSeq, byte(i)})
+	}
+
+	conn.release()
+	waitFor(t, func() bool {
+		for _, ty := range conn.types() {
+			if ty == CmdSetFrequency {
+				return true
+			}
+		}
+		return false
+	})
+	// And it goes out ahead of the queued audio, since it can never crowd it out.
+	got := conn.types()
+	for i, ty := range got[1:] {
+		if ty == CmdSetFrequency {
+			if i != 0 {
+				t.Errorf("command delivered behind %d audio datagrams: %v", i, got)
+			}
+			break
+		}
+	}
+	if w.AudioDrops() == 0 {
+		t.Error("expected the flood itself to be shed")
 	}
 }
 
