@@ -52,8 +52,23 @@ func Open(index int, sampleRate int, centerFreq uint64) (*Device, error) {
 		return nil, fmt.Errorf("reset buffer: %w", err)
 	}
 
-	log.Printf("[sdr] opened device %d: sample_rate=%d center_freq=%d",
-		index, sampleRate, centerFreq)
+	// Report the tuner the driver thinks it is talking to, and the gain range
+	// it offers. Both are diagnostics for the same failure: an RTL-SDR Blog V4
+	// carries an R828D and needs a librtlsdr new enough to know that, and the
+	// stock package on Raspberry Pi OS is not. A driver that misidentifies the
+	// tuner still opens the device and still streams — it is just deaf, which
+	// arrives at the listener as exactly the same complaint as a DSP bug.
+	// The gain list matters too: every level in the chain scales with the tuner
+	// gain, so the squelch numbers only mean anything against a known ceiling.
+	tuner := dev.GetTunerType()
+	if gains, gerr := dev.GetTunerGains(); gerr == nil && len(gains) > 0 {
+		log.Printf("[sdr] opened device %d: tuner=%s gains %.1f–%.1f dB in %d steps, sample_rate=%d center_freq=%d",
+			index, tuner, float64(gains[0])/10, float64(gains[len(gains)-1])/10, len(gains),
+			sampleRate, centerFreq)
+	} else {
+		log.Printf("[sdr] opened device %d: tuner=%s, sample_rate=%d center_freq=%d",
+			index, tuner, sampleRate, centerFreq)
+	}
 
 	return &Device{
 		dev:        dev,
