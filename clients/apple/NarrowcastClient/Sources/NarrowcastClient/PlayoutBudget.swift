@@ -8,6 +8,12 @@ import Foundation
 /// a stall adds packets that never come back out. Two different mechanisms are
 /// needed to keep it bounded, because there are two different ways it grows.
 ///
+/// `queuedFrames` must count only what has not yet been rendered. Delay the
+/// output route adds after that — the hardware buffer, or a Bluetooth hop — is
+/// real, but no dropped packet shortens it, and counting it here makes the
+/// standing-latency rule below chase an excess it can never drain. See
+/// AudioPlayer.deviceLatency.
+///
 ///   * A burst past `maxFrames` is shed immediately, down to `targetFrames`,
 ///     with the gap between the two acting as hysteresis so one burst is shed
 ///     once instead of oscillating around the ceiling.

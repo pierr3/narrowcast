@@ -50,13 +50,16 @@ final class ConnectionViewModel: ObservableObject {
 
     /// Measured round trip over the whole path (phone → relay → Pi → back).
     @Published var rttMs: Int?
-    /// Audio sitting in the local jitter buffer, in ms. Sampled alongside the
-    /// RTT so both come from the same instant.
+    /// Local audio delay in ms: what is queued for playback plus what the output
+    /// route adds behind it, which on a Bluetooth route is most of it. Sampled
+    /// alongside the RTT so both come from the same instant. Reads 0 with the
+    /// squelch shut, when there is no audio to be late.
     @Published var bufferMs: Int?
 
-    /// End-to-end audio delay estimate: one network hop, the jitter buffer, and
-    /// the server's 20 ms DSP block. Half the RTT is the honest figure for a
-    /// one-way path — the reply leg isn't part of the audio's journey.
+    /// End-to-end audio delay estimate: one network hop, the local playout and
+    /// output path, and the server's 20 ms DSP block. Half the RTT is the honest
+    /// figure for a one-way path — the reply leg isn't part of the audio's
+    /// journey.
     var audioLatencyMs: Int? {
         guard let bufferMs else { return nil }
         let network = (rttMs ?? 0) / 2

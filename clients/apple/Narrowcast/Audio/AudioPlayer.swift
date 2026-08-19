@@ -23,7 +23,9 @@ import UIKit
 // stall adds packets that never come back out. Left unmanaged it ratchets, and
 // playback ends up sitting a quarter-second behind the radio for the rest of the
 // session, which reads as "laggy" even on a LAN with zero packet loss. So the
-// backlog is tracked explicitly and used for two things:
+// backlog is tracked explicitly — as frames scheduled but not yet *rendered*,
+// which is the part shedding a packet can actually shorten — and used for two
+// things:
 //
 //   * Which packets are worth playing at all is decided by PlayoutBudget, which
 //     sheds both bursts past the ceiling and standing latency below it.
@@ -46,11 +48,31 @@ public final class AudioPlayer: @unchecked Sendable {
     /// engine from.
     private let controlQueue = DispatchQueue(label: "narrowcast.audio.control")
 
+    /// What the output route adds after the engine has rendered a buffer: the
+    /// hardware buffer, plus the codec and radio hop on a Bluetooth route. Real
+    /// delay for the listener, so it belongs in the reported latency — but not in
+    /// the shedding decision, because dropping packets cannot shorten it.
+    ///
+    /// Counting it as backlog was a bug with teeth on Bluetooth, where it is
+    /// 150-200 ms: more than the whole standing-latency target, so the budget saw
+    /// permanent excess it could never drain, and dropped every packet until the
+    /// queue emptied — a quarter-second hole in the audio every few seconds, on
+    /// exactly the route most listeners use.
+    private var deviceLatency: Double {
+        #if canImport(UIKit)
+        let session = AVAudioSession.sharedInstance()
+        return session.outputLatency + session.ioBufferDuration
+        #else
+        return engine.outputNode.presentationLatency
+        #endif
+    }
+
     private struct State {
         var prerolledPackets: Int = 0
         var playing: Bool = false
         var sessionConfigured: Bool = false
-        /// Frames scheduled but not yet played back — the current latency.
+        /// Frames scheduled but not yet rendered by the engine. This is the part
+        /// of the delay that is ours: it is what a shed packet removes.
         var queuedFrames: Int = 0
         /// Bumped on every start/stop transition, and checked by the deferred
         /// pause below. A pause decided when the queue ran dry must not land
@@ -95,10 +117,24 @@ public final class AudioPlayer: @unchecked Sendable {
         engine.connect(player, to: engine.mainMixerNode, format: fmt)
     }
 
-    /// Current playback backlog in seconds plus how many packets have been shed
-    /// to keep it bounded. Diagnostics only.
+    /// Current local audio delay in seconds — the scheduled backlog plus what the
+    /// output route adds behind it — and how many packets have been shed to keep
+    /// the first part bounded. Diagnostics only.
+    ///
+    /// Read outside the lock: it touches the audio session, and nothing in the
+    /// enqueue path should ever wait on that.
     public var latency: (seconds: Double, droppedPackets: Int) {
-        stateLock.withLock { (Double($0.queuedFrames) / sampleRate, $0.budget.droppedPackets) }
+        let device = deviceLatency
+        return stateLock.withLock { state -> (seconds: Double, droppedPackets: Int) in
+            guard state.queuedFrames > 0 else {
+                // Nothing in flight: the squelch is shut and there is no audio to
+                // be late. Adding the route's latency here would report a delay on
+                // silence.
+                return (0.0, state.budget.droppedPackets)
+            }
+            return (Double(state.queuedFrames) / sampleRate + device,
+                    state.budget.droppedPackets)
+        }
     }
 
     public func stop() {
@@ -165,9 +201,13 @@ public final class AudioPlayer: @unchecked Sendable {
         // Schedule before starting: the other order can spin the engine a tick on
         // an empty player and mute briefly. This call is synchronous, so the
         // buffer is queued by the time anything below runs.
+        // .dataRendered, not .dataPlayedBack: the difference between them is the
+        // output route's own latency, and counting that as backlog makes the
+        // budget try to shed delay that no dropped packet can remove. See
+        // deviceLatency.
         let frames = samples.count
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            self?.framesPlayed(frames)
+        player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
+            self?.framesRendered(frames)
         }
 
         // Transport calls go through controlQueue so play and pause can never run
@@ -185,15 +225,15 @@ public final class AudioPlayer: @unchecked Sendable {
         }
     }
 
-    /// Called from the engine's completion callback once a buffer has actually
-    /// been played out.
-    private func framesPlayed(_ frames: Int) {
+    /// Called from the engine's completion callback once a buffer has been
+    /// rendered. The route may still be playing it out; see deviceLatency.
+    private func framesRendered(_ frames: Int) {
         let pauseGeneration = stateLock.withLock { state -> UInt64? in
             state.queuedFrames = max(0, state.queuedFrames - frames)
             guard state.playing, state.queuedFrames == 0 else { return nil }
-            // Nothing left to play. Re-arm the preroll so the next transmission
-            // rebuilds a cushion rather than running with zero slack, where any
-            // jitter is an audible chop.
+            // Nothing left to hand the engine. Re-arm the preroll so the next
+            // transmission rebuilds a cushion rather than running with zero
+            // slack, where any jitter is an audible chop.
             state.playing = false
             state.prerolledPackets = 0
             state.generation &+= 1
