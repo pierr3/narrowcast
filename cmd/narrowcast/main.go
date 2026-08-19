@@ -658,7 +658,9 @@ type dspChain struct {
 
 	// dcBlock removes the tuner's LO leakage from the raw IQ before anything
 	// reads it. See dsp.IQDCBlocker for why that matters to four stages at once.
+	// dcFloor decides which blocks it may learn from; see demodBlock.
 	dcBlock *dsp.IQDCBlocker
+	dcFloor *dsp.PowerFloor
 
 	// Scratch, reused every block.
 	iq       []complex128 // CU8 → complex
@@ -719,6 +721,10 @@ func (c *dspChain) Reset() {
 		// retune invalidates the estimate rather than merely disturbing it.
 		c.dcBlock.Reset()
 	}
+	if c.dcFloor != nil {
+		// So does the noise floor it learns from.
+		c.dcFloor.Reset()
+	}
 	if c.opusEnc != nil {
 		c.opusEnc.Reset()
 	}
@@ -777,6 +783,19 @@ const (
 	// on frequencies that get removed straight afterwards.
 	amPresenceHz = 2000.0
 	amPresenceQ  = 0.9
+
+	// dcQuietMarginDb is how far above the channel's own noise floor a block may
+	// read and still be counted as empty for the purpose of learning the tuner's
+	// DC offset. A carrier only 3 dB out of the noise is not worth hearing, so
+	// nothing is lost by refusing to learn from it; 5 dB out is a transmission.
+	dcQuietMarginDb = 3.0
+	// The floor is a minimum over dcFloorWindows windows of dcFloorWindowBlocks
+	// each: at 20 ms per block, four windows of 5 s, so any 5-second stretch of
+	// dead air in the last 20 s establishes it. Long enough that a busy channel
+	// still has one, short enough that a receiver whose noise floor really has
+	// risen — a gain change, a different antenna — recognises the new one.
+	dcFloorWindowBlocks = 250
+	dcFloorWindows      = 4
 
 	// How often to look for the carrier. Ground stations don't move, so this
 	// only has to catch a *different* station keying up.
@@ -866,6 +885,28 @@ func (c *dspChain) demodBlock(iq []complex128, squelchDb float64, tunedHz uint64
 		c.Restart()
 	}
 	c.squelchWasOpen = open
+
+	// Refine the tuner's DC estimate, from this block's residual, if this block
+	// is empty. Two conditions, and both are load-bearing.
+	//
+	// It must be quiet *relative to this channel's own noise floor*, not merely
+	// under the squelch. An AM carrier tuned dead on frequency sits at DC, which
+	// is exactly where the leakage is, so a block containing one teaches the
+	// blocker to cancel the very thing it is there to receive — and the gate's
+	// threshold is wherever the listener wanted audio to start, so a station a
+	// decibel below it is still a station. Measured with a weak on-channel
+	// carrier held under the squelch for two seconds and then let through, the
+	// gate-only test cost 57 dB of output SNR: the carrier was cancelled, the
+	// envelope detector rectified what was left, and the voice came out an
+	// octave up. See TestAMWeakCarrierSurvivesTheSquelch.
+	//
+	// And it must be refined through a signal while priming, because leakage is
+	// what inflates channel power in the first place: an uncorrected receiver
+	// reads a dead channel as busy, holds the gate open, and would never offer a
+	// block the first condition and a shut gate could both accept.
+	if c.dcFloor.Observe(channelPowerDb) && (!open || c.dcBlock.Priming()) {
+		c.dcBlock.Refine(iq)
+	}
 
 	// Carrier tracking + narrow filtering (AM only). Tracking reads the wide
 	// stream above; only the audio path gets narrowed.
@@ -1137,6 +1178,7 @@ func buildDSPChain(mode protocol.DemodMode, cfg *config.Config, opusBitrate int)
 		opusEnc:       opusEnc,
 		audioRate:     audioRate,
 		dcBlock:       dsp.NewIQDCBlocker(0),
+		dcFloor:       dsp.NewPowerFloor(dcQuietMarginDb, dcFloorWindowBlocks, dcFloorWindows),
 		hann:          dsp.NewHannWindow(cfg.FFTSize),
 		fftFrame:      make([]complex128, cfg.FFTSize),
 		fftBins:       make([]byte, cfg.FFTBins),
@@ -1445,14 +1487,6 @@ func runPipeline(state *serverState, stop <-chan struct{}) {
 			}
 			signalPowerDb = float32(channelPowerDb)
 			squelchOpen = open
-
-			// Refine the DC estimate only on quiet blocks. A carrier tuned dead
-			// on frequency also sits at DC, so adapting through a transmission
-			// would subtract the signal itself. Leakage drifts over minutes and
-			// transmissions last seconds, so holding still costs nothing.
-			if !squelchOpen || chain.dcBlock.Priming() {
-				chain.dcBlock.Refine(iq)
-			}
 
 			// Send status datagram periodically.
 			// Payload: [float32 smeter][float32 squelch][uint8 mode][uint64 freqHz]

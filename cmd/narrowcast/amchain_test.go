@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"math/cmplx"
 	"math/rand"
 	"testing"
 	"time"
@@ -245,6 +246,140 @@ func TestAMCarrierHandoverToANewStation(t *testing.T) {
 	}
 	if worst < 10 {
 		t.Errorf("worst output SNR in the first 300 ms of the new station was %.1f dB", worst)
+	}
+}
+
+// scaledIQ applies a level and a tuner leakage term to a block, modelling a weak
+// station seen through a real dongle. Every RTL-SDR leaks its LO into its own
+// passband as a constant complex offset, and the simulator models it too; without
+// it these measurements would flatter the receiver, because the whole hazard is
+// that an on-channel carrier is indistinguishable from that leakage.
+func scaledIQ(iq []complex128, level float64, leakage complex128) []complex128 {
+	out := make([]complex128, len(iq))
+	for i, s := range iq {
+		out[i] = s*complex(level, 0) + leakage
+	}
+	return out
+}
+
+// amWeakCarrierChain runs the chain the way the pipeline does — subtract the DC
+// estimate, then demodulate — over dead air, then optionally over a weak carrier
+// held under the squelch, then over the same carrier with the gate open. It
+// returns the worst output SNR once the chain has settled, and the DC estimate.
+func amWeakCarrierChain(t *testing.T, shutBlocks int, shutDb float64) (worstSNR float64, dcMag float64) {
+	t.Helper()
+	const level = 0.15
+	leakage := complex(0.02, -0.015)
+
+	cfg := config.DefaultConfig()
+	cfg.SampleRate = amTestRate
+	chain, err := buildDSPChain(protocol.ModeAM, cfg, cfg.OpusBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(5))
+	var phase, modPhase float64
+	block := 0
+	feed := func(iq []complex128, thresh float64) ([]float64, float64, bool) {
+		chain.dcBlock.Process(iq)
+		out, pwr, open := chain.demodBlock(iq, thresh, 121_500_000, testClock(block))
+		block++
+		return out, pwr, open
+	}
+	carrier := func() []complex128 {
+		return scaledIQ(amSignal(amBlockLen, &phase, &modPhase, 0, 0.02, 0.7, rng), level, leakage)
+	}
+
+	// Dead air first, with the gate shut, so the estimate learns the leakage and
+	// nothing else.
+	for i := 0; i < 150; i++ {
+		feed(scaledIQ(noiseOnly(amBlockLen, 0.02, rng), level, leakage), shutDb)
+	}
+	if got := cmplx.Abs(chain.dcBlock.Offset()); math.Abs(got-cmplx.Abs(leakage)) > 0.1*cmplx.Abs(leakage) {
+		t.Fatalf("priming on dead air estimated %.4f, want the leakage at %.4f", got, cmplx.Abs(leakage))
+	}
+
+	// The weak station transmits, still under the squelch.
+	for i := 0; i < shutBlocks; i++ {
+		if _, pwr, open := feed(carrier(), shutDb); open {
+			t.Fatalf("gate open at %.1f dB with the threshold at %.1f", pwr, shutDb)
+		}
+	}
+	dcMag = cmplx.Abs(chain.dcBlock.Offset())
+
+	// The operator lowers the squelch to hear it.
+	worstSNR = math.Inf(1)
+	for i := 0; i < 40; i++ {
+		out, _, open := feed(carrier(), -200)
+		if !open {
+			t.Fatalf("block %d: gate shut with the threshold at -200", i)
+		}
+		if i >= 20 {
+			if snr := blockSNR(out); snr < worstSNR {
+				worstSNR = snr
+			}
+		}
+	}
+	return worstSNR, dcMag
+}
+
+// A station too weak to open the squelch must not teach the receiver to cancel
+// its own carrier.
+//
+// An AM carrier tuned dead on frequency sits at DC, which is exactly where the
+// tuner's leakage sits, so the DC blocker cannot tell them apart — and it used to
+// refine on any block with the gate shut. But the gate's threshold is wherever
+// the listener wanted audio to start, not where the channel goes quiet, so every
+// transmission below it was learned as leakage and then subtracted out of the
+// next one. Measured here, that cost 57 dB of output SNR: with the carrier gone
+// the envelope detector rectifies what is left, which doubles the pitch and is
+// the "robotic voice" a listener reports. Refining only on blocks down at the
+// channel's own noise floor (dsp.PowerFloor) is what fixes it.
+func TestAMWeakCarrierSurvivesTheSquelch(t *testing.T) {
+	// -10 dB is above the weak carrier's channel power, so the gate stays shut
+	// over a station that is genuinely transmitting.
+	const shutDb = -10
+
+	control, _ := amWeakCarrierChain(t, 0, shutDb)
+	after, dc := amWeakCarrierChain(t, 100, shutDb)
+	t.Logf("output SNR %.1f dB after 2 s under the squelch, %.1f dB without it; DC estimate %.4f",
+		after, control, dc)
+
+	if after < 20 {
+		t.Errorf("output SNR %.1f dB after the carrier sat under the squelch", after)
+	}
+	if dc > 0.05 {
+		t.Errorf("DC estimate grew to %.4f, i.e. it absorbed the carrier", dc)
+	}
+}
+
+// The bootstrap the priming window exists for, which the noise-floor test must
+// not break: leakage is what inflates channel power, so an uncorrected receiver
+// reads a dead channel as busy and holds the gate open. If refining needed a shut
+// gate it would never start, and the receiver would sit there deaf.
+func TestAMDCEstimateConvergesWithTheGateHeldOpen(t *testing.T) {
+	leakage := complex(0.05, -0.04)
+	cfg := config.DefaultConfig()
+	cfg.SampleRate = amTestRate
+	chain, err := buildDSPChain(protocol.ModeAM, cfg, cfg.OpusBitrate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(9))
+
+	for i := 0; i < 150; i++ {
+		iq := scaledIQ(noiseOnly(amBlockLen, 0.02, rng), 1, leakage)
+		chain.dcBlock.Process(iq)
+		// Threshold below anything, so the gate never shuts.
+		if _, _, open := chain.demodBlock(iq, -200, 121_500_000, testClock(i)); !open {
+			t.Fatalf("block %d: gate shut with the threshold at -200", i)
+		}
+	}
+	got := chain.dcBlock.Offset()
+	t.Logf("estimated %.4f%+.4fi against a leakage of %.4f%+.4fi",
+		real(got), imag(got), real(leakage), imag(leakage))
+	if cmplx.Abs(got-leakage) > 0.1*cmplx.Abs(leakage) {
+		t.Errorf("estimate %v never converged on the leakage at %v", got, leakage)
 	}
 }
 
