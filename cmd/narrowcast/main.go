@@ -743,7 +743,7 @@ func (c *dspChain) Reset() {
 func (c *dspChain) Restart() {
 	// The tuning the last station was found at says nothing about this one, and
 	// on an offset-carrier channel they differ by several kHz — so drop the lock
-	// and let the scan below run on this block rather than up to two scan
+	// and let trackCarrier scan on this block rather than up to two scan
 	// intervals from now.
 	c.carrierLocked = false
 	c.lastCarrierScan = time.Time{}
@@ -786,8 +786,10 @@ const (
 
 	// dcQuietMarginDb is how far above the channel's own noise floor a block may
 	// read and still be counted as empty for the purpose of learning the tuner's
-	// DC offset. A carrier only 3 dB out of the noise is not worth hearing, so
-	// nothing is lost by refusing to learn from it; 5 dB out is a transmission.
+	// DC offset. It has to allow something, since the noise itself wanders block
+	// to block. 3 dB is where the two errors balance: a carrier that close to the
+	// floor is unreadable anyway, so learning from it costs little, while
+	// anything stronger is a transmission and is now protected.
 	dcQuietMarginDb = 3.0
 	// The floor is a minimum over dcFloorWindows windows of dcFloorWindowBlocks
 	// each: at 20 ms per block, four windows of 5 s, so any 5-second stretch of
