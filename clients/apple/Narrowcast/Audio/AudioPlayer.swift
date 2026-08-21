@@ -119,17 +119,23 @@ public final class AudioPlayer: @unchecked Sendable {
     ///
     /// Read outside the lock: it touches the audio session, and nothing in the
     /// enqueue path should ever wait on that.
-    public var latency: (seconds: Double, droppedPackets: Int) {
+    /// `seconds` is the whole delay the listener feels. `buffered` is the part
+    /// that is ours — the scheduled backlog, without what the output route adds
+    /// behind it. They are reported separately because only the second one says
+    /// anything about the buffer's health: on AirPods the route contributes
+    /// 150-200 ms that no shed packet can shorten, and judging the buffer by a
+    /// total that includes it marks a perfect stream as struggling.
+    public var latency: (seconds: Double, buffered: Double, droppedPackets: Int) {
         let device = deviceLatency
-        return stateLock.withLock { state -> (seconds: Double, droppedPackets: Int) in
+        return stateLock.withLock { state -> (seconds: Double, buffered: Double, droppedPackets: Int) in
             guard state.queuedFrames > 0 else {
                 // Nothing in flight: the squelch is shut and there is no audio to
                 // be late. Adding the route's latency here would report a delay on
                 // silence.
-                return (0.0, state.budget.droppedPackets)
+                return (0.0, 0.0, state.budget.droppedPackets)
             }
-            return (Double(state.queuedFrames) / sampleRate + device,
-                    state.budget.droppedPackets)
+            let buffered = Double(state.queuedFrames) / sampleRate
+            return (buffered + device, buffered, state.budget.droppedPackets)
         }
     }
 

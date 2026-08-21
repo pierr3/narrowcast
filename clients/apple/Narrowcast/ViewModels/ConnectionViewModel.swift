@@ -60,6 +60,10 @@ final class ConnectionViewModel: ObservableObject {
     /// output path, and the server's 20 ms DSP block. Half the RTT is the honest
     /// figure for a one-way path — the reply leg isn't part of the audio's
     /// journey.
+    /// The scheduled backlog on its own, without the output route or the
+    /// network. What the delay badge is coloured by.
+    @Published var audioBufferedMs: Int?
+
     var audioLatencyMs: Int? {
         guard let bufferMs else { return nil }
         let network = (rttMs ?? 0) / 2
@@ -572,7 +576,11 @@ final class ConnectionViewModel: ObservableObject {
             rttMs = Int((seconds * 1000).rounded())
             // Sampled here rather than on a timer of its own: both numbers then
             // describe the same instant, and 0.5 Hz is plenty for a readout.
-            bufferMs = pipelineHolder.latency.map { Int(($0.seconds * 1000).rounded()) }
+            let latency = pipelineHolder.latency
+            bufferMs = latency.map { Int(($0.seconds * 1000).rounded()) }
+            // Kept apart from bufferMs because only this part says whether the
+            // jitter buffer is healthy; see LatencyBadge.tint.
+            audioBufferedMs = latency.map { Int(($0.buffered * 1000).rounded()) }
 
         case .audio, .fft, .unknown:
             // Audio + FFT handled in the pump directly.

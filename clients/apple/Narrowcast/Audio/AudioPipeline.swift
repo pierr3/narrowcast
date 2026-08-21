@@ -74,7 +74,7 @@ final class AudioPipeline: @unchecked Sendable {
     }
 
     /// Current playback backlog in seconds, plus packets shed to bound it.
-    var latency: (seconds: Double, droppedPackets: Int) { player.latency }
+    var latency: (seconds: Double, buffered: Double, droppedPackets: Int) { player.latency }
 
     func setMuted(_ muted: Bool) {
         mutedFlag.withLock { $0 = muted }

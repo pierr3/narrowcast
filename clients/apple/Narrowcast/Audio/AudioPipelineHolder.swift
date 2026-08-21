@@ -36,7 +36,7 @@ final class AudioPipelineHolder: @unchecked Sendable {
     }
 
     /// Playback backlog of the current pipeline, or nil if there isn't one.
-    var latency: (seconds: Double, droppedPackets: Int)? {
+    var latency: (seconds: Double, buffered: Double, droppedPackets: Int)? {
         lock.withLock { $0 }?.latency
     }
 

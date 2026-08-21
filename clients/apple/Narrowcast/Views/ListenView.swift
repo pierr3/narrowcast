@@ -57,7 +57,7 @@ struct ListenView: View {
             Text(stateLabel).font(.caption).foregroundStyle(.secondary)
             Spacer()
             if let latency = vm.audioLatencyMs {
-                LatencyBadge(audioMs: latency, rttMs: vm.rttMs)
+                LatencyBadge(audioMs: latency, bufferedMs: vm.audioBufferedMs ?? latency, rttMs: vm.rttMs)
             }
             if let loss = vm.lastLoss {
                 LossBadge(sample: loss)
@@ -284,6 +284,7 @@ struct ListenView: View {
 // link can be told apart from a deep jitter buffer.
 struct LatencyBadge: View {
     let audioMs: Int
+    let bufferedMs: Int
     let rttMs: Int?
 
     // Two labelled values rather than one number and a bare second one. The
@@ -292,7 +293,7 @@ struct LatencyBadge: View {
     // both are shown.
     var body: some View {
         HStack(spacing: 6) {
-            value("delay", audioMs, tint: color)
+            value("delay", audioMs, tint: Self.tint(bufferedMs: bufferedMs))
             if let rttMs {
                 value("net", rttMs, tint: .secondary)
             }
@@ -320,13 +321,22 @@ struct LatencyBadge: View {
             : "Network round trip \(ms) milliseconds")
     }
 
-    /// Thresholds match what the audio path allows: the jitter buffer sheds
-    /// above 400 ms, so anything past that is a struggling link, not buffering.
-    private var color: Color {
-        switch audioMs {
-        case ..<250:  return .secondary
-        case ..<500:  return .yellow
-        default:      return .red
+    /// Thresholds come from PlayoutTuning rather than being written down here.
+    /// They were hardcoded against an older, much smaller buffer, and when the
+    /// buffer was resized to match the measured path the badge went red on a
+    /// perfectly healthy stream — it was reporting the fix as a fault.
+    ///
+    /// The decision is made on the buffered part alone. The badge *shows* the
+    /// whole delay, output route included, because that is what the listener
+    /// feels; but the route adds 150-200 ms on AirPods that no shed packet can
+    /// shorten, so colouring by the total would mark every Bluetooth listener
+    /// as struggling.
+    static func tint(bufferedMs: Int) -> Color {
+        let tuning = PlayoutTuning.standard
+        switch bufferedMs {
+        case ...tuning.targetLatencyMs: return .secondary
+        case ...tuning.maxLatencyMs:    return .yellow
+        default:                        return .red
         }
     }
 }
