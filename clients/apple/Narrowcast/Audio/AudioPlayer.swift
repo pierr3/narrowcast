@@ -32,6 +32,10 @@ import UIKit
 //   * When the backlog reaches zero (squelch closed, transmission over) playback
 //     pauses and the preroll re-arms, so the next transmission starts with a
 //     cushion instead of playing each packet the instant it lands.
+//
+// How big that cushion is, and how much standing backlog is tolerated, is not
+// decided here — see PlayoutTuning, where the numbers sit next to the
+// measurement that produced them.
 public final class AudioPlayer: @unchecked Sendable {
 
     public let sampleRate: Double
@@ -86,23 +90,15 @@ public final class AudioPlayer: @unchecked Sendable {
         var budget: PlayoutBudget
     }
 
-    /// - Parameters:
-    ///   - maxLatency: backlog ceiling. 400 ms is past where a monitoring
-    ///     listener notices lag, and generous enough to keep a genuinely lossy
-    ///     link intact, since standing latency is handled separately.
-    ///   - targetLatency: what shedding drains to, and the most standing latency
-    ///     tolerated. 120 ms is a comfortable cushion for wifi jitter.
-    public init(sampleRate: Int,
-                prerollPackets: Int = 3,
-                maxLatency: TimeInterval = 0.4,
-                targetLatency: TimeInterval = 0.12) throws {
+    /// - Parameter tuning: how much audio to hold before playing it. The
+    ///   default is sized from a measurement of the relay path rather than
+    ///   guessed — see PlayoutTuning, which carries the numbers and where they
+    ///   came from.
+    public init(sampleRate: Int, tuning: PlayoutTuning = .standard) throws {
         self.sampleRate = Double(sampleRate)
-        self.prerollPackets = prerollPackets
+        self.prerollPackets = tuning.prerollPackets()
         self.stateLock = OSAllocatedUnfairLock(
-            initialState: State(budget: PlayoutBudget(
-                maxFrames: Int(Double(sampleRate) * maxLatency),
-                targetFrames: Int(Double(sampleRate) * targetLatency)
-            ))
+            initialState: State(budget: tuning.makeBudget(sampleRate: sampleRate))
         )
 
         let fmt = AVAudioFormat(

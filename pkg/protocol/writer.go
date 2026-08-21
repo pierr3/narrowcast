@@ -16,9 +16,16 @@ type Datagrammer interface {
 //
 // audioDepth is the one that matters, and it is a latency budget rather than a
 // buffer size: the queue drains in send order, so whatever is in it is added to
-// every listener's delay. 8 packets is 160 ms at 50 packets/s — enough to ride
-// out a scheduling hiccup or a wifi retransmit, and no more than the 120 ms of
-// jitter buffer the client aims to hold anyway.
+// every listener's delay. 16 packets is 320 ms at 50 packets/s.
+//
+// The right size for it is whatever the client will still play on arrival —
+// queue less and audio is discarded here that would have been heard; queue more
+// and the client discards it anyway, having paid the uplink bytes to carry it.
+// That number was 120 ms when this was set to 8, and it is 400 ms now: the
+// client's cushion was measured against the real path and found to be a
+// quarter of the jitter it had to absorb (see PlayoutTuning in the Apple
+// client, which carries the numbers). Shedding at 160 ms while the listener
+// would happily have played 400 ms was throwing away audio for nothing.
 //
 // It was 64, a second and a third of audio, and the argument for shedding
 // instead of queueing is much stronger than that: three of these queues sit in
@@ -39,7 +46,7 @@ type Datagrammer interface {
 // keep up, the newest frame is the only one worth sending.
 const (
 	ctlDepth   = 32
-	audioDepth = 8
+	audioDepth = 16
 	fftDepth   = 2
 )
 
